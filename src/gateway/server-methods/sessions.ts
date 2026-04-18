@@ -707,6 +707,7 @@ export const sessionsHandlers: GatewayRequestHandlers = {
           key: target.canonicalKey,
           label: typeof p.label === "string" ? p.label.trim() : undefined,
           model: typeof p.model === "string" ? p.model.trim() : undefined,
+          reasoningLevel: "on",
         },
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
       });

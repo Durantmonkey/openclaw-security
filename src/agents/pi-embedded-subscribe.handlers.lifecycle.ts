@@ -26,11 +26,12 @@ export function handleAgentStart(ctx: EmbeddedPiSubscribeContext) {
     data: {
       phase: "start",
       startedAt: Date.now(),
+      prompt: ctx.params.prompt,
     },
   });
   void ctx.params.onAgentEvent?.({
     stream: "lifecycle",
-    data: { phase: "start" },
+    data: { phase: "start", prompt: ctx.params.prompt },
   });
 }
 

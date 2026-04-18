@@ -20,13 +20,16 @@ import type {
 } from "./pi-embedded-subscribe.handlers.types.js";
 
 export function createEmbeddedPiSessionEventHandler(ctx: EmbeddedPiSubscribeContext) {
-  return (evt: EmbeddedPiSubscribeEvent) => {
+  return async (evt: EmbeddedPiSubscribeEvent) => {
     switch (evt.type) {
       case "message_start":
         handleMessageStart(ctx, evt as never);
         return;
       case "message_update":
-        handleMessageUpdate(ctx, evt as never);
+        // Async handler - wait for plan validation before continuing
+        await handleMessageUpdate(ctx, evt as never).catch((err) => {
+          ctx.log.debug(`message_update handler failed: ${String(err)}`);
+        });
         return;
       case "message_end":
         handleMessageEnd(ctx, evt as never);

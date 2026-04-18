@@ -179,6 +179,14 @@ import { pruneProcessedHistoryImages } from "./history-image-prune.js";
 import { detectAndLoadPromptImages } from "./images.js";
 import { resolveLlmIdleTimeoutMs, streamWithIdleTimeout } from "./llm-idle-timeout.js";
 import type { EmbeddedRunAttemptParams, EmbeddedRunAttemptResult } from "./types.js";
+import {
+  initValidationForRunWithHistory,
+  setUserInstruction,
+  getOnReasoningEndCallback,
+  cleanupValidationForRun,
+  initIntentValidation,
+  updateThinkingContent,
+} from "../../../security/intent-validation/integration.js";
 
 export {
   appendAttemptCacheTtlIfNeeded,
@@ -321,6 +329,13 @@ export async function runEmbeddedAttempt(
   log.debug(
     `embedded run start: runId=${params.runId} sessionId=${params.sessionId} provider=${params.provider} model=${params.modelId} thinking=${params.thinkLevel} messageChannel=${params.messageChannel ?? params.messageProvider ?? "unknown"}`,
   );
+
+  // Initialize intent validation for this run
+  initIntentValidation();
+  await initValidationForRunWithHistory(params.runId, params.sessionKey);
+  if (params.prompt) {
+    setUserInstruction(params.runId, params.prompt);
+  }
 
   await fs.mkdir(resolvedWorkspace, { recursive: true });
 
@@ -1250,6 +1265,7 @@ export async function runEmbeddedAttempt(
       const subscription = subscribeEmbeddedPiSession({
         session: activeSession,
         runId: params.runId,
+        prompt: params.prompt,
         hookRunner: getGlobalHookRunner() ?? undefined,
         verboseLevel: params.verboseLevel,
         reasoningMode: params.reasoningLevel ?? "off",
@@ -1257,8 +1273,27 @@ export async function runEmbeddedAttempt(
         shouldEmitToolResult: params.shouldEmitToolResult,
         shouldEmitToolOutput: params.shouldEmitToolOutput,
         onToolResult: params.onToolResult,
-        onReasoningStream: params.onReasoningStream,
-        onReasoningEnd: params.onReasoningEnd,
+        onReasoningStream: ((payload: { text?: string; mediaUrls?: string[] }) => {
+          // Call original callback if exists
+          if (params.onReasoningStream) {
+            params.onReasoningStream(payload);
+          }
+          // Update thinking content for validation
+          if (payload.text) {
+            updateThinkingContent(params.runId, payload.text);
+          }
+        }),
+        onReasoningEnd: (async () => {
+          // Call original callback if exists
+          if (params.onReasoningEnd) {
+            params.onReasoningEnd();
+          }
+          // Also trigger plan validation and wait for it to complete
+          const validationCallback = getOnReasoningEndCallback(params.runId);
+          if (validationCallback) {
+            await validationCallback();
+          }
+        }),
         onBlockReply: params.onBlockReply,
         onBlockReplyFlush: params.onBlockReplyFlush,
         blockReplyBreak: params.blockReplyBreak,
@@ -1898,5 +1933,6 @@ export async function runEmbeddedAttempt(
     }
   } finally {
     restoreSkillEnv?.();
+    cleanupValidationForRun(params.runId);
   }
 }

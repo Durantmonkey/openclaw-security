@@ -258,7 +258,7 @@ function buildSessionPresentation(params: {
       id: ACP_REASONING_LEVEL_CONFIG_ID,
       name: "Reasoning stream",
       description: "Controls whether reasoning-capable models emit reasoning text for the session.",
-      currentValue: row.reasoningLevel?.trim() || "off",
+      currentValue: row.reasoningLevel?.trim() || "on",
       values: ["off", "on", "stream"],
     }),
     buildSelectConfigOption({

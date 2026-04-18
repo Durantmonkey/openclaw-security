@@ -26,6 +26,7 @@ import {
   emitAgentEvent,
   registerAgentRunContext,
 } from "../infra/agent-events.js";
+import { startAuditLogger } from "../infra/audit-logger.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
 import { getRemoteSkillEligibility } from "../infra/skills-remote.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
@@ -874,6 +875,9 @@ export async function agentCommand(
   runtime: RuntimeEnv = defaultRuntime,
   deps: CliDeps = createDefaultDeps(),
 ) {
+  // Start audit logger if enabled (supports both --local and gateway modes)
+  startAuditLogger(process.env);
+
   return await agentCommandInternal(
     {
       ...opts,

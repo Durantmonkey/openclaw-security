@@ -72,12 +72,23 @@ function isTranscriptOnlyOpenClawAssistantMessage(message: AgentMessage | undefi
   return provider === "openclaw" && (model === "delivery-mirror" || model === "gateway-injected");
 }
 
-function emitReasoningEnd(ctx: EmbeddedPiSubscribeContext) {
+async function emitReasoningEnd(ctx: EmbeddedPiSubscribeContext) {
   if (!ctx.state.reasoningStreamOpen) {
     return;
   }
   ctx.state.reasoningStreamOpen = false;
-  void ctx.params.onReasoningEnd?.();
+
+  // Emit thinking_end event for audit logging
+  emitAgentEvent({
+    runId: ctx.params.runId,
+    stream: "thinking",
+    data: {
+      type: "thinking_end",
+    },
+  });
+
+  // Wait for plan validation to complete before continuing
+  await ctx.params.onReasoningEnd?.();
 }
 
 export function resolveSilentReplyFallbackText(params: {
@@ -183,7 +194,7 @@ export function handleMessageStart(
   void ctx.params.onAssistantMessageStart?.();
 }
 
-export function handleMessageUpdate(
+export async function handleMessageUpdate(
   ctx: EmbeddedPiSubscribeContext,
   evt: AgentEvent & { message: AgentMessage; assistantMessageEvent?: unknown },
 ) {
@@ -229,7 +240,7 @@ export function handleMessageUpdate(
       if (!ctx.state.reasoningStreamOpen) {
         ctx.state.reasoningStreamOpen = true;
       }
-      emitReasoningEnd(ctx);
+      await emitReasoningEnd(ctx);
     }
     return;
   }
@@ -299,7 +310,7 @@ export function handleMessageUpdate(
     }
     // Detect when thinking block ends (</think> tag processed)
     if (wasThinking && !ctx.state.partialBlockState.thinking) {
-      emitReasoningEnd(ctx);
+      await emitReasoningEnd(ctx);
     }
     const parsedDelta = visibleDelta ? ctx.consumePartialReplyDirectives(visibleDelta) : null;
     const parsedFull = parseReplyDirectives(stripTrailingDirective(next));
@@ -542,7 +553,11 @@ export function handleMessageEnd(
   if (!shouldEmitReasoningBeforeAnswer) {
     maybeEmitReasoning();
   }
-  if (!ctx.params.silentExpected && ctx.state.streamReasoning && rawThinking) {
+  // If emittedReasoningViaStreaming is true, reasoning was already emitted during streaming.
+  // Skip the message_end emit to avoid duplication (emittedReasoningViaStreaming is set to true
+  // in emitReasoningStream and reset by resetAssistantMessageState at message_start, so it accurately
+  // tracks whether this message's streaming phase already emitted reasoning).
+  if (!ctx.params.silentExpected && ctx.state.streamReasoning && rawThinking && !ctx.state.emittedReasoningViaStreaming) {
     ctx.emitReasoningStream(rawThinking);
   }
 

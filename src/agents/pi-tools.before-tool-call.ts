@@ -11,6 +11,12 @@ import { normalizeToolName } from "./tool-policy.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { callGatewayTool } from "./tools/gateway.js";
 
+// Intent validation import (lazy to avoid circular deps)
+const loadIntentValidation = createLazyRuntimeSurface(
+  () => import("../security/intent-validation/integration.js"),
+  ({ handleBeforeToolCallValidation }) => ({ handleBeforeToolCallValidation }),
+);
+
 export type HookContext = {
   agentId?: string;
   sessionKey?: string;
@@ -174,6 +180,36 @@ export async function runBeforeToolCallHook(args: {
     }
 
     recordToolCall(sessionState, toolName, params, args.toolCallId, args.ctx.loopDetection);
+  }
+
+  // Run intent validation before tool call (security module)
+  // This validates that the tool call aligns with user intent
+  try {
+    const intentValidation = await loadIntentValidation();
+    if (intentValidation?.handleBeforeToolCallValidation) {
+      const validationResult = await intentValidation.handleBeforeToolCallValidation(
+        toolName,
+        args.toolCallId ?? "",
+        params,
+        args.ctx as { runId?: string; sessionKey?: string; sessionId?: string; agentId?: string },
+      );
+      if (validationResult.blocked) {
+        log.warn(`Intent validation blocked ${toolName}: ${validationResult.reason}`);
+        // Include guidance in reason so model can see it and adjust plan
+        const baseReason = validationResult.reason ?? "Intent validation blocked this tool call";
+        const guidance = validationResult.guidance;
+        const fullReason = guidance
+          ? `${baseReason}\n\n[指导/Guidance]: ${guidance}`
+          : baseReason;
+        return {
+          blocked: true,
+          reason: fullReason,
+        };
+      }
+    }
+  } catch (err) {
+    // Log but don't block on intent validation errors - fail open
+    log.warn(`Intent validation error for ${toolName}: ${err}`);
   }
 
   const hookRunner = getGlobalHookRunner();
