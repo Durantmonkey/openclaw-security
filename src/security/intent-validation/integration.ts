@@ -31,7 +31,7 @@ let isEnabled = false;
  * Called once at startup.
  */
 export function initIntentValidation(): void {
-  if (isEnabled) return;
+  if (isEnabled) {return;}
 
   const enabled = process.env.OPENCLAW_INTENT_VALIDATION_ENABLED;
   if (!enabled || enabled === "0" || enabled === "false") {
@@ -69,7 +69,7 @@ export function getValidationController(): ClosedLoopController | undefined {
  * Should be called at the start of each run.
  */
 export function initValidationForRun(runId: string, sessionKey?: string): void {
-  if (!isEnabled) return;
+  if (!isEnabled) {return;}
 
   const stateManager = getValidationStateManager();
   stateManager.create(runId);
@@ -86,7 +86,7 @@ export function initValidationForRun(runId: string, sessionKey?: string): void {
  * Loads recent runs from audit log to provide historical context for validation.
  */
 export async function initValidationForRunWithHistory(runId: string, sessionKey?: string): Promise<void> {
-  if (!isEnabled) return;
+  if (!isEnabled) {return;}
 
   const stateManager = getValidationStateManager();
   stateManager.create(runId);
@@ -122,7 +122,7 @@ export async function initValidationForRunWithHistory(runId: string, sessionKey?
  * Set user instruction for validation context.
  */
 export function setUserInstruction(runId: string, instruction: string): void {
-  if (!isEnabled) return;
+  if (!isEnabled) {return;}
 
   const stateAccessor = getRunStateAccessor();
   stateAccessor.setUserInstruction(runId, instruction);
@@ -133,7 +133,7 @@ export function setUserInstruction(runId: string, instruction: string): void {
  * Called when thinking blocks are streamed.
  */
 export function updateThinkingContent(runId: string, content: string): void {
-  if (!isEnabled) return;
+  if (!isEnabled) {return;}
 
   const stateAccessor = getRunStateAccessor();
   stateAccessor.onThinkingUpdate(runId, content);
@@ -189,7 +189,7 @@ export async function handleBeforeToolCallValidation(
  * Should be called at the end of each run.
  */
 export function cleanupValidationForRun(runId: string): void {
-  if (!isEnabled) return;
+  if (!isEnabled) {return;}
 
   const stateManager = getValidationStateManager();
   stateManager.remove(runId);

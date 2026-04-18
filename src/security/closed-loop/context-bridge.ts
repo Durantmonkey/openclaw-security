@@ -73,7 +73,7 @@ export class RunStateAccessor {
    */
   onThinkingComplete(runId: string): void {
     const state = this.stateByRunId.get(runId);
-    if (!state) return;
+    if (!state) {return;}
 
     // Save completed thinking to history
     if (state.currentThinking.trim()) {
@@ -136,7 +136,7 @@ export class RunStateAccessor {
    */
   onToolCallEnd(runId: string, toolCallId: string, result: unknown): void {
     const state = this.stateByRunId.get(runId);
-    if (!state) return;
+    if (!state) {return;}
 
     state.toolCallResults.set(toolCallId, result);
   }
@@ -153,7 +153,7 @@ export class RunStateAccessor {
     // Build previous tool calls list
     const previousToolCalls: PreviousToolCall[] = [];
     for (const [toolCallId, toolCall] of state.toolCalls) {
-      if (toolCallId === state.firstToolCallId) continue; // Skip first tool in previous
+      if (toolCallId === state.firstToolCallId) {continue;} // Skip first tool in previous
       const result = state.toolCallResults.get(toolCallId);
       previousToolCalls.push({
         toolName: toolCall.toolName,
@@ -182,7 +182,7 @@ export class RunStateAccessor {
     args: Record<string, unknown>,
   ): ValidationContext | undefined {
     const baseContext = this.getContext(runId);
-    if (!baseContext) return undefined;
+    if (!baseContext) {return undefined;}
 
     return {
       ...baseContext,

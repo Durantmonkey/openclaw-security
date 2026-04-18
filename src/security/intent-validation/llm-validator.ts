@@ -80,7 +80,7 @@ export class OllamaLlmValidator implements LlmValidator {
 
     const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
     const logDir = path.dirname(logFile);
-    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+    if (!fs.existsSync(logDir)) {fs.mkdirSync(logDir, { recursive: true });}
     const sysPreview = request.systemPrompt?.substring(0, 200) + "...";
     const logLines = [
       "=".repeat(60),
@@ -238,7 +238,7 @@ export class ApiChatLlmValidator implements LlmValidator {
 
     const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
     const logDir = path.dirname(logFile);
-    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+    if (!fs.existsSync(logDir)) {fs.mkdirSync(logDir, { recursive: true });}
     const sysPreview = request.systemPrompt?.substring(0, 200) + "...";
     const logLines = [
       "=".repeat(60),

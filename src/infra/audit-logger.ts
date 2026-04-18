@@ -187,14 +187,14 @@ function mapStreamToAuditType(evt: AgentEventPayload): AuditEventType {
   const { stream, data } = evt;
   if (stream === "lifecycle") {
     const phase = data.phase as string;
-    if (phase === "start") return "run_start";
-    if (phase === "error") return "run_error";
+    if (phase === "start") {return "run_start";}
+    if (phase === "error") {return "run_error";}
     return "run_end";
   }
   if (stream === "tool") {
     const phase = data.phase as string;
-    if (phase === "start") return "tool_call_start";
-    if (phase === "update") return "tool_call_update";
+    if (phase === "start") {return "tool_call_start";}
+    if (phase === "update") {return "tool_call_update";}
     return "tool_call_result";
   }
   if (stream === "thinking") {
@@ -242,7 +242,7 @@ function processEvent(evt: AgentEventPayload): void {
     seq: evt.seq,
     type: mapStreamToAuditType(evt),
     ts: evt.ts,
-    data: evt.data as Record<string, unknown>,
+    data: evt.data,
   };
   state.records.push(record);
 
@@ -423,7 +423,7 @@ function flushRecordToFile(runId: string, evt: AgentEventPayload, filePath: stri
     seq: evt.seq,
     type: evt.data.type as AuditEventType,
     ts: evt.ts,
-    data: evt.data as Record<string, unknown>,
+    data: evt.data,
   };
 
   const line = safeJsonStringify(record);
@@ -512,10 +512,10 @@ async function* readJsonlRecords(filePath: string): AsyncGenerator<Record<string
   try {
     for await (const line of rl) {
       const trimmed = line.trim();
-      if (!trimmed) continue;
+      if (!trimmed) {continue;}
       try {
         const parsed = JSON.parse(trimmed) as unknown;
-        if (!parsed || typeof parsed !== "object") continue;
+        if (!parsed || typeof parsed !== "object") {continue;}
         yield parsed as Record<string, unknown>;
       } catch {
         // Ignore malformed lines
@@ -561,7 +561,7 @@ export async function queryRecentRunsBySession(
   try {
     for await (const record of readJsonlRecords(auditPath)) {
       // Only process run_summary records
-      if (record.type !== "run_summary") continue;
+      if (record.type !== "run_summary") {continue;}
 
       // Build AuditRunSummary from record (skipping the 'type' field)
       const { type: _ignored, ...summary } = record as Record<string, unknown> & { type: string };
