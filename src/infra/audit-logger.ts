@@ -78,6 +78,7 @@ export interface AuditThinkingBlock {
  */
 export interface AuditToolCallRecord {
   ts: number;
+  toolCallId?: string;
   toolName: string;
   args: Record<string, unknown>;
   result?: unknown;
@@ -107,6 +108,8 @@ export interface AuditRunSummary {
   userPrompt?: string;
   thinkingBlocks: AuditThinkingBlock[];
   toolCalls: AuditToolCallRecord[];
+  /** Tool call summaries indexed by toolCallId */
+  toolCallSummaries: Array<{ toolCallId: string; summary: string }>;
   validations: AuditValidationRecord[];
   assistantTexts: string[];
 }
@@ -125,6 +128,8 @@ type RunState = {
   startedAt: number;
   endedAt?: number;
   toolCalls: Map<string, AuditToolCall>;
+  /** Tool call summaries indexed by toolCallId (set after validation) */
+  toolCallSummaries: Map<string, string>;
   thinkingBuffer: string;
   thinkingBufferTs: number;  // timestamp when current thinking buffer started
   thinkingHistory: AuditThinkingBlock[];
@@ -221,6 +226,7 @@ function getOrCreateRunState(runId: string): RunState {
       records: [],
       startedAt: Date.now(),
       toolCalls: new Map(),
+      toolCallSummaries: new Map(),
       thinkingBuffer: "",
       thinkingBufferTs: 0,
       thinkingHistory: [],
@@ -372,11 +378,13 @@ function finalizeRun(runId: string): AuditRunSummary | undefined {
   // Convert toolCalls Map to AuditToolCallRecord[] with ts instead of startedAt
   const toolCalls: AuditToolCallRecord[] = Array.from(state.toolCalls.values()).map((tc) => ({
     ts: tc.startedAt,
+    toolCallId: tc.toolCallId,
     toolName: tc.toolName,
     args: tc.args,
     result: tc.result,
     isError: tc.isError,
     durationMs: tc.endedAt ? tc.endedAt - tc.startedAt : endedAt - tc.startedAt,
+    summary: tc.toolCallId ? state.toolCallSummaries.get(tc.toolCallId) : undefined,
   }));
 
   // Build thinkingBlocks - include pending buffer if any
@@ -397,6 +405,10 @@ function finalizeRun(runId: string): AuditRunSummary | undefined {
     userPrompt: state.userPrompt,
     thinkingBlocks,
     toolCalls,
+    toolCallSummaries: Array.from(state.toolCallSummaries.entries()).map(([toolCallId, summary]) => ({
+      toolCallId,
+      summary,
+    })),
     validations: state.validations,
     assistantTexts: state.assistantTextBuffer ? [state.assistantTextBuffer] : [],
   };
@@ -488,6 +500,21 @@ export function shutdown(): void {
   }
   runs.clear();
   isActive = false;
+}
+
+/**
+ * Record a tool call summary after validation.
+ * This should be called after tool call validation completes to store the summary
+ * for later association with the tool call record in finalizeRun.
+ */
+export function recordToolCallSummary(runId: string, toolCallId: string, summary: string): void {
+  const state = runs.get(runId);
+  if (!state) {
+    console.error(`[audit] recordToolCallSummary: no state for runId=${runId}`);
+    return;
+  }
+  state.toolCallSummaries.set(toolCallId, summary);
+  console.error(`[audit] recorded summary for toolCallId=${toolCallId} in runId=${runId}`);
 }
 
 /**

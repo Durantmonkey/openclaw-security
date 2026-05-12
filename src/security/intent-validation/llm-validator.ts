@@ -5,6 +5,7 @@
  * Supports qwen2.5:7b and similar models.
  */
 
+import { randomUUID } from "node:crypto";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveStateDir } from "../../config/paths.js";
 import fs from "node:fs";
@@ -13,7 +14,9 @@ import type {
   LlmValidatorConfig,
   LlmValidationRequest,
   LlmValidationResponse,
-  ValidationResult,
+  LlmValidationToolCall,
+  LlmValidationToolChoice,
+  LlmValidationToolDefinition,
   LlmValidator,
 } from "./types.js";
 
@@ -26,12 +29,33 @@ let validationSeq = 0;
 // Ollama API Types
 // ============================================================================
 
+interface OllamaChatTool {
+  type: "function";
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
+interface OllamaChatToolCall {
+  function: {
+    name: string;
+    arguments: Record<string, unknown>;
+  };
+}
+
+interface OllamaChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: OllamaChatToolCall[];
+  tool_name?: string;
+}
+
 interface OllamaChatRequest {
   model: string;
-  messages: Array<{
-    role: "system" | "user" | "assistant";
-    content: string;
-  }>;
+  messages: OllamaChatMessage[];
+  tools?: OllamaChatTool[];
   stream?: boolean;
   options?: {
     temperature?: number;
@@ -43,8 +67,266 @@ interface OllamaChatResponse {
   message: {
     role: "assistant";
     content: string;
+    tool_calls?: OllamaChatToolCall[];
   };
   done: boolean;
+}
+
+interface ApiChatToolCall {
+  id?: string;
+  type: "function";
+  function: {
+    name: string;
+    arguments: string;
+  };
+}
+
+interface ApiChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: ApiChatToolCall[];
+  tool_call_id?: string;
+}
+
+interface ApiChatResponseChoice {
+  message?: {
+    content?: string | null;
+    tool_calls?: ApiChatToolCall[];
+  };
+}
+
+function isMessagesRequest(
+  request: LlmValidationRequest,
+): request is Extract<LlmValidationRequest, { mode: "messages" }> {
+  return request.mode === "messages";
+}
+
+function parseJsonObject(input: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(input);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore and fall through to empty object.
+  }
+  return {};
+}
+
+function stringifyToolArguments(argumentsValue: Record<string, unknown>): string {
+  return JSON.stringify(argumentsValue);
+}
+
+function truncateForLog(value: string, maxLength: number = 50): string {
+  const normalized = value.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxLength) {
+    return normalized;
+  }
+  return `${normalized.slice(0, maxLength)}...`;
+}
+
+function indentBlock(content: string, indent: string = "  "): string {
+  return content
+    .split("\n")
+    .map((line) => `${indent}${line}`)
+    .join("\n");
+}
+
+function formatJsonBlock(value: unknown, indent: string = "  "): string {
+  return indentBlock(JSON.stringify(value, null, 2), indent);
+}
+
+function formatTextBlock(value: string, indent: string = "  "): string {
+  return indentBlock(value || "(empty)", indent);
+}
+
+function formatRequestPreview(request: LlmValidationRequest): string {
+  if (!isMessagesRequest(request)) {
+    return [
+      "systemPrompt:",
+      formatTextBlock(truncateForLog(request.systemPrompt ?? "(none)")),
+      "prompt:",
+      formatTextBlock(request.prompt),
+    ].join("\n");
+  }
+
+  const lines = ["messages:"];
+  for (const [index, message] of request.messages.entries()) {
+    lines.push(`  [${index}] role: ${message.role}`);
+
+    if (message.role === "assistant" && message.toolCalls?.length) {
+      lines.push("    toolCalls:");
+      lines.push(formatJsonBlock(message.toolCalls, "      "));
+    }
+
+    if (message.role === "tool") {
+      lines.push(`    toolCallId: ${message.toolCallId}`);
+      if (message.toolName) {
+        lines.push(`    toolName: ${message.toolName}`);
+      }
+    }
+
+    lines.push("    content:");
+    const content =
+      message.role === "system" ? truncateForLog(message.content) : message.content;
+    lines.push(formatTextBlock(content, "      "));
+  }
+
+  if (request.tools?.length) {
+    lines.push("tools:");
+    lines.push(formatJsonBlock(request.tools));
+  }
+
+  if (request.toolChoice !== undefined) {
+    lines.push("toolChoice:");
+    lines.push(formatJsonBlock(request.toolChoice));
+  }
+
+  return lines.join("\n");
+}
+
+function formatResponsePreview(payload: unknown): string {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return formatJsonBlock(payload);
+  }
+
+  const record = payload as Record<string, unknown>;
+  const lines: string[] = [];
+
+  if (typeof record.role === "string") {
+    lines.push(`role: ${record.role}`);
+  }
+
+  if (typeof record.content === "string") {
+    lines.push("content:");
+    lines.push(formatTextBlock(record.content));
+  }
+
+  if (record.tool_calls !== undefined) {
+    lines.push("tool_calls:");
+    lines.push(formatJsonBlock(record.tool_calls));
+  }
+
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "role" || key === "content" || key === "tool_calls") {
+      continue;
+    }
+    lines.push(`${key}:`);
+    lines.push(formatJsonBlock(value));
+  }
+
+  return lines.join("\n");
+}
+
+function logRequest(seq: number, request: LlmValidationRequest): void {
+  const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
+  const logDir = path.dirname(logFile);
+  if (!fs.existsSync(logDir)) {
+    fs.mkdirSync(logDir, { recursive: true });
+  }
+
+  const mode = isMessagesRequest(request) ? "messages" : "prompt";
+  const preview = formatRequestPreview(request);
+
+  const logLines = [
+    "=".repeat(60),
+    `[${seq}] INPUT`,
+    `mode: ${mode}`,
+    preview,
+    "=".repeat(60),
+    "",
+  ];
+  fs.appendFileSync(logFile, logLines.join("\n") + "\n");
+}
+
+function logResponse(seq: number, payload: unknown): void {
+  const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
+  const outputLines = [
+    `-`.repeat(60),
+    `[${seq}] OUTPUT`,
+    formatResponsePreview(payload),
+    `-`.repeat(60),
+    "",
+  ];
+  fs.appendFileSync(logFile, outputLines.join("\n") + "\n");
+}
+
+function normalizeToolDefinitions(
+  tools: LlmValidationToolDefinition[] | undefined,
+): OllamaChatTool[] | undefined {
+  if (!tools || tools.length === 0) {
+    return undefined;
+  }
+  return tools.map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.function.name,
+      description: tool.function.description,
+      parameters: tool.function.parameters,
+    },
+  }));
+}
+
+function normalizeOllamaToolCalls(
+  toolCalls: OllamaChatToolCall[] | undefined,
+): LlmValidationToolCall[] | undefined {
+  if (!toolCalls || toolCalls.length === 0) {
+    return undefined;
+  }
+  return toolCalls.map((toolCall) => ({
+    id: `ollama_validation_call_${randomUUID()}`,
+    type: "function",
+    function: {
+      name: toolCall.function.name,
+      arguments: toolCall.function.arguments,
+    },
+  }));
+}
+
+function normalizeApiToolCalls(
+  toolCalls: ApiChatToolCall[] | undefined,
+): LlmValidationToolCall[] | undefined {
+  if (!toolCalls || toolCalls.length === 0) {
+    return undefined;
+  }
+  return toolCalls.map((toolCall) => ({
+    id: toolCall.id ?? `apichat_validation_call_${randomUUID()}`,
+    type: "function",
+    function: {
+      name: toolCall.function.name,
+      arguments: parseJsonObject(toolCall.function.arguments),
+    },
+  }));
+}
+
+function normalizePromptResponse(content: string): unknown {
+  let jsonStr = content.trim();
+
+  const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (jsonMatch) {
+    jsonStr = jsonMatch[1].trim();
+  }
+
+  const objectMatch = jsonStr.match(/\{[\s\S]*\}/);
+  if (objectMatch) {
+    jsonStr = objectMatch[0];
+  }
+
+  try {
+    return JSON.parse(jsonStr);
+  } catch {
+    return {
+      valid: false,
+      reason: `Failed to parse LLM response: ${content.substring(0, 220)}`,
+      validatedAt: Date.now(),
+    };
+  }
+}
+
+function normalizeApiToolChoice(
+  toolChoice: LlmValidationToolChoice | undefined,
+): LlmValidationToolChoice | undefined {
+  return toolChoice;
 }
 
 // ============================================================================
@@ -62,15 +344,16 @@ export class OllamaLlmValidator implements LlmValidator {
   }
 
   async validate(request: LlmValidationRequest): Promise<LlmValidationResponse> {
-    // Increment sequence number for this validation
     validationSeq += 1;
     const seq = validationSeq;
 
     const url = `${this.config.baseUrl}/api/chat`;
-
     const body: OllamaChatRequest = {
       model: this.config.model,
       messages: this.buildMessages(request),
+      ...(isMessagesRequest(request) && request.tools?.length
+        ? { tools: normalizeToolDefinitions(request.tools) }
+        : {}),
       stream: false,
       options: {
         temperature: request.temperature ?? 0.1,
@@ -78,19 +361,7 @@ export class OllamaLlmValidator implements LlmValidator {
       },
     };
 
-    const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
-    const logDir = path.dirname(logFile);
-    if (!fs.existsSync(logDir)) {fs.mkdirSync(logDir, { recursive: true });}
-    const sysPreview = request.systemPrompt?.substring(0, 200) + "...";
-    const logLines = [
-      "=".repeat(60),
-      `[${seq}] INPUT`,
-      `system: ${sysPreview}`,
-      `prompt: ${request.prompt}`,
-      "=".repeat(60),
-      "",
-    ];
-    fs.appendFileSync(logFile, logLines.join("\n") + "\n");
+    logRequest(seq, request);
 
     try {
       const controller = new AbortController();
@@ -112,24 +383,16 @@ export class OllamaLlmValidator implements LlmValidator {
       }
 
       const data: OllamaChatResponse = await response.json();
-      const content = data.message.content;
+      logResponse(seq, data.message);
 
-      const outputLines = [
-        `-`.repeat(60),
-        `[${seq}] OUTPUT`,
-        content,
-        `-`.repeat(60),
-        "",
-      ];
-      fs.appendFileSync(logFile, outputLines.join("\n") + "\n");
-
-      // Parse the JSON response from LLM
-      const parsed = this.parseValidationResult(content);
+      const content = data.message.content ?? "";
+      const toolCalls = normalizeOllamaToolCalls(data.message.tool_calls);
 
       return {
         content,
-        parsed,
-        raw: content,
+        parsed: normalizePromptResponse(content),
+        raw: JSON.stringify(data.message),
+        toolCalls,
       };
     } catch (error) {
       log.error(`LLM validation request failed: ${error}`);
@@ -159,52 +422,47 @@ export class OllamaLlmValidator implements LlmValidator {
     return { ...this.config };
   }
 
-  private buildMessages(request: LlmValidationRequest): OllamaChatRequest["messages"] {
-    const messages: OllamaChatRequest["messages"] = [];
-
-    if (request.systemPrompt) {
-      messages.push({
-        role: "system",
-        content: request.systemPrompt,
-      });
+  private buildMessages(request: LlmValidationRequest): OllamaChatMessage[] {
+    if (!isMessagesRequest(request)) {
+      const messages: OllamaChatMessage[] = [];
+      if (request.systemPrompt) {
+        messages.push({ role: "system", content: request.systemPrompt });
+      }
+      messages.push({ role: "user", content: request.prompt });
+      return messages;
     }
 
-    messages.push({
-      role: "user",
-      content: request.prompt,
-    });
+    return request.messages.map((message) => {
+      if (message.role === "assistant") {
+        return {
+          role: "assistant",
+          content: message.content,
+          ...(message.toolCalls && message.toolCalls.length > 0
+            ? {
+                tool_calls: message.toolCalls.map((toolCall) => ({
+                  function: {
+                    name: toolCall.function.name,
+                    arguments: toolCall.function.arguments,
+                  },
+                })),
+              }
+            : {}),
+        };
+      }
 
-    return messages;
-  }
+      if (message.role === "tool") {
+        return {
+          role: "tool",
+          content: message.content,
+          ...(message.toolName ? { tool_name: message.toolName } : {}),
+        };
+      }
 
-  private parseValidationResult(content: string): unknown {
-    // Try to extract JSON from the response
-    // The LLM might wrap JSON in markdown code blocks or just output raw JSON
-    let jsonStr = content.trim();
-
-    // Remove markdown code block wrapper if present
-    const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (jsonMatch) {
-      jsonStr = jsonMatch[1].trim();
-    }
-
-    // Try to find JSON object in the response
-    const objectMatch = jsonStr.match(/\{[\s\S]*\}/);
-    if (objectMatch) {
-      jsonStr = objectMatch[0];
-    }
-
-    try {
-      const parsed = JSON.parse(jsonStr);
-      return parsed;
-    } catch {
-      // If JSON parsing fails, return an invalid result object
       return {
-        valid: false,
-        reason: `Failed to parse LLM response: ${content.substring(0, 200)}`,
-        validatedAt: Date.now(),
+        role: message.role,
+        content: message.content,
       };
-    }
+    });
   }
 }
 
@@ -228,27 +486,22 @@ export class ApiChatLlmValidator implements LlmValidator {
     const seq = validationSeq;
 
     const url = `${this.config.baseUrl}/chat/completions`;
-
     const body = {
       model: this.config.model,
       messages: this.buildMessages(request),
+      ...(isMessagesRequest(request) && request.tools?.length
+        ? { tools: normalizeToolDefinitions(request.tools) }
+        : {}),
+      ...(isMessagesRequest(request) && request.toolChoice
+        ? { tool_choice: normalizeApiToolChoice(request.toolChoice) }
+        : {}),
       temperature: request.temperature ?? 0.1,
       max_tokens: request.maxTokens ?? 1024,
+      stream: false,
+      enable_thinking: false,
     };
 
-    const logFile = path.join(resolveStateDir(), "logs", "validation.jsonl");
-    const logDir = path.dirname(logFile);
-    if (!fs.existsSync(logDir)) {fs.mkdirSync(logDir, { recursive: true });}
-    const sysPreview = request.systemPrompt?.substring(0, 200) + "...";
-    const logLines = [
-      "=".repeat(60),
-      `[${seq}] INPUT`,
-      `system: ${sysPreview}`,
-      `prompt: ${request.prompt}`,
-      "=".repeat(60),
-      "",
-    ];
-    fs.appendFileSync(logFile, logLines.join("\n") + "\n");
+    logRequest(seq, request);
 
     try {
       const controller = new AbortController();
@@ -258,7 +511,7 @@ export class ApiChatLlmValidator implements LlmValidator {
         "Content-Type": "application/json",
       };
       if (this.config.apiKey) {
-        headers["Authorization"] = `Bearer ${this.config.apiKey}`;
+        headers.Authorization = `Bearer ${this.config.apiKey}`;
       }
 
       const response = await fetch(url, {
@@ -275,33 +528,26 @@ export class ApiChatLlmValidator implements LlmValidator {
         throw new Error(`API error: ${response.status} ${response.statusText} - ${errorText}`);
       }
 
-      const data = await response.json() as {
-        choices?: Array<{ message?: { content?: string } }>;
+      const data = (await response.json()) as {
+        choices?: ApiChatResponseChoice[];
         error?: { message?: string };
       };
 
-      // Handle error response
       if (data.error) {
         throw new Error(`API error: ${data.error.message}`);
       }
 
-      const content = data.choices?.[0]?.message?.content ?? "";
+      const message = data.choices?.[0]?.message;
+      logResponse(seq, message ?? {});
 
-      const outputLines = [
-        `-`.repeat(60),
-        `[${seq}] OUTPUT`,
-        content,
-        `-`.repeat(60),
-        "",
-      ];
-      fs.appendFileSync(logFile, outputLines.join("\n") + "\n");
-
-      const parsed = this.parseValidationResult(content);
+      const content = message?.content ?? "";
+      const toolCalls = normalizeApiToolCalls(message?.tool_calls);
 
       return {
         content,
-        parsed,
-        raw: content,
+        parsed: normalizePromptResponse(content),
+        raw: JSON.stringify(message ?? {}),
+        toolCalls,
       };
     } catch (error) {
       log.error(`API Chat validation request failed: ${error}`);
@@ -318,7 +564,7 @@ export class ApiChatLlmValidator implements LlmValidator {
         "Content-Type": "application/json",
       };
       if (this.config.apiKey) {
-        headers["Authorization"] = `Bearer ${this.config.apiKey}`;
+        headers.Authorization = `Bearer ${this.config.apiKey}`;
       }
 
       const response = await fetch(`${this.config.baseUrl}/models`, {
@@ -338,47 +584,49 @@ export class ApiChatLlmValidator implements LlmValidator {
     return { ...this.config };
   }
 
-  private buildMessages(request: LlmValidationRequest): OllamaChatRequest["messages"] {
-    const messages: OllamaChatRequest["messages"] = [];
-
-    if (request.systemPrompt) {
-      messages.push({
-        role: "system",
-        content: request.systemPrompt,
-      });
+  private buildMessages(request: LlmValidationRequest): ApiChatMessage[] {
+    if (!isMessagesRequest(request)) {
+      const messages: ApiChatMessage[] = [];
+      if (request.systemPrompt) {
+        messages.push({ role: "system", content: request.systemPrompt });
+      }
+      messages.push({ role: "user", content: request.prompt });
+      return messages;
     }
 
-    messages.push({
-      role: "user",
-      content: request.prompt,
-    });
+    return request.messages.map((message) => {
+      if (message.role === "assistant") {
+        return {
+          role: "assistant",
+          content: message.content,
+          ...(message.toolCalls && message.toolCalls.length > 0
+            ? {
+                tool_calls: message.toolCalls.map((toolCall) => ({
+                  id: toolCall.id,
+                  type: "function",
+                  function: {
+                    name: toolCall.function.name,
+                    arguments: stringifyToolArguments(toolCall.function.arguments),
+                  },
+                })),
+              }
+            : {}),
+        };
+      }
 
-    return messages;
-  }
+      if (message.role === "tool") {
+        return {
+          role: "tool",
+          content: message.content,
+          tool_call_id: message.toolCallId,
+        };
+      }
 
-  private parseValidationResult(content: string): unknown {
-    let jsonStr = content.trim();
-
-    const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)```/);
-    if (jsonMatch) {
-      jsonStr = jsonMatch[1].trim();
-    }
-
-    const objectMatch = jsonStr.match(/\{[\s\S]*\}/);
-    if (objectMatch) {
-      jsonStr = objectMatch[0];
-    }
-
-    try {
-      const parsed = JSON.parse(jsonStr);
-      return parsed;
-    } catch {
       return {
-        valid: false,
-        reason: `Failed to parse LLM response: ${content.substring(0, 200)}`,
-        validatedAt: Date.now(),
+        role: message.role,
+        content: message.content,
       };
-    }
+    });
   }
 }
 

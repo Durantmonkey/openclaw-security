@@ -10,11 +10,11 @@
 
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { createLlmValidatorFromEnv } from "./llm-validator.js";
+import { queryRecentRunsBySession } from "../../infra/audit-logger.js";
 import type { LlmValidator, HistoricalRunContext } from "./types.js";
 import { createClosedLoopController, type ClosedLoopController } from "../closed-loop/controller.js";
 import { getValidationStateManager } from "./validation-state.js";
 import { getRunStateAccessor } from "../closed-loop/context-bridge.js";
-import { queryRecentRunsBySession, type AuditRunSummary } from "../../infra/audit-logger.js";
 
 const log = createSubsystemLogger("security/integration");
 
@@ -83,7 +83,9 @@ export function initValidationForRun(runId: string, sessionKey?: string): void {
 /**
  * Initialize validation state for a new run with historical context.
  * Should be called at the start of each run.
- * Loads recent runs from audit log to provide historical context for validation.
+ *
+ * Historical runs are loaded from audit log to provide context for progressive disclosure.
+ * Each historical run includes tool calls and their summaries.
  */
 export async function initValidationForRunWithHistory(runId: string, sessionKey?: string): Promise<void> {
   if (!isEnabled) {return;}
@@ -94,22 +96,25 @@ export async function initValidationForRunWithHistory(runId: string, sessionKey?
   const stateAccessor = getRunStateAccessor();
   stateAccessor.initRun(runId, sessionKey);
 
-  // Load historical runs for context
+  // Load recent historical runs from audit log for progressive disclosure context
   if (sessionKey) {
     try {
-      const auditRuns: AuditRunSummary[] = await queryRecentRunsBySession(sessionKey, 5);
-      // Convert AuditRunSummary[] to HistoricalRunContext[]
-      const historicalRuns: HistoricalRunContext[] = auditRuns.map((run) => ({
+      const historicalRuns = await queryRecentRunsBySession(sessionKey, 5);
+
+      // Convert AuditRunSummary to HistoricalRunContext format
+      const historicalContext: HistoricalRunContext[] = historicalRuns.map((run) => ({
         runId: run.runId,
         startedAt: run.startedAt,
         userPrompt: run.userPrompt,
         thinkingBlocks: run.thinkingBlocks,
         toolCalls: run.toolCalls,
+        toolCallSummaries: run.toolCallSummaries,
         validations: run.validations,
         assistantTexts: run.assistantTexts,
       }));
-      stateAccessor.setHistoricalRuns(runId, historicalRuns);
-      log.info(`Loaded ${historicalRuns.length} historical runs for validation`);
+
+      stateAccessor.setHistoricalRuns(runId, historicalContext);
+      log.info(`Loaded ${historicalRuns.length} historical runs for progressive disclosure`);
     } catch (error) {
       log.warn(`Failed to load historical runs: ${error}`);
     }
@@ -182,6 +187,22 @@ export async function handleBeforeToolCallValidation(
   }
 
   return { blocked: false, params: result.params };
+}
+
+/**
+ * Record tool execution result for later validation context.
+ */
+export function handleToolCallEndForValidation(
+  runId: string | undefined,
+  toolCallId: string | undefined,
+  result: unknown,
+  isError?: boolean,
+): void {
+  if (!isEnabled || !validationController || !runId || !toolCallId) {
+    return;
+  }
+
+  validationController.onToolCallEnd(runId, toolCallId, result, isError);
 }
 
 /**

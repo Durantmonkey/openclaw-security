@@ -11,6 +11,7 @@ import type {
   ToolCallInfo,
   PreviousToolCall,
   HistoricalRunContext,
+  ToolCallSummary,
 } from "../intent-validation/types.js";
 
 const log = createSubsystemLogger("security/context-bridge");
@@ -32,6 +33,8 @@ interface LiveRunState {
   firstToolCallId?: string;
   /** Historical runs context (loaded from audit log) */
   historicalRuns?: HistoricalRunContext[];
+  /** Tool call summaries for progressive disclosure */
+  toolCallSummaries: ToolCallSummary[];
 }
 
 /**
@@ -51,6 +54,7 @@ export class RunStateAccessor {
       currentThinking: "",
       toolCalls: new Map(),
       toolCallResults: new Map(),
+      toolCallSummaries: [],
     });
     log.info(`Initialized RunStateAccessor for run ${runId}`);
   }
@@ -153,9 +157,9 @@ export class RunStateAccessor {
     // Build previous tool calls list
     const previousToolCalls: PreviousToolCall[] = [];
     for (const [toolCallId, toolCall] of state.toolCalls) {
-      if (toolCallId === state.firstToolCallId) {continue;} // Skip first tool in previous
       const result = state.toolCallResults.get(toolCallId);
       previousToolCalls.push({
+        toolCallId,
         toolName: toolCall.toolName,
         args: toolCall.args,
         result,
@@ -169,6 +173,7 @@ export class RunStateAccessor {
       agentThinkingChain: state.thinkingHistory,
       previousToolCalls,
       historicalRuns: state.historicalRuns,
+      toolCallSummaries: state.toolCallSummaries,
     };
   }
 
@@ -208,6 +213,30 @@ export class RunStateAccessor {
   removeRun(runId: string): void {
     this.stateByRunId.delete(runId);
     log.info(`Removed RunStateAccessor for run ${runId}`);
+  }
+
+  /**
+   * Add a tool call summary for progressive disclosure.
+   */
+  addToolCallSummary(runId: string, summary: ToolCallSummary): void {
+    const state = this.stateByRunId.get(runId);
+    if (!state) {
+      log.warn(`RunStateAccessor: unknown run ${runId}`);
+      return;
+    }
+    state.toolCallSummaries.push(summary);
+    log.info(`Added tool call summary for ${summary.toolCallId} (${summary.toolName}) in run ${runId}`);
+  }
+
+  /**
+   * Get tool call summaries for a run.
+   */
+  getToolCallSummaries(runId: string): ToolCallSummary[] {
+    const state = this.stateByRunId.get(runId);
+    if (!state) {
+      return [];
+    }
+    return state.toolCallSummaries;
   }
 }
 

@@ -5,6 +5,7 @@ import {
   buildExecApprovalUnavailableReplyPayload,
 } from "../infra/exec-approval-reply.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
+import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
 import type { PluginHookAfterToolCallEvent } from "../plugins/types.js";
 import { normalizeTextForComparison } from "./pi-embedded-helpers.js";
 import { isMessagingTool, isMessagingToolSendAction } from "./pi-embedded-messaging.js";
@@ -25,6 +26,11 @@ import { inferToolMetaFromArgs } from "./pi-embedded-utils.js";
 import { consumeAdjustedParamsForToolCall } from "./pi-tools.before-tool-call.js";
 import { buildToolMutationState, isSameToolMutationAction } from "./tool-mutation.js";
 import { normalizeToolName } from "./tool-policy.js";
+
+const loadIntentValidation = createLazyRuntimeSurface(
+  () => import("../security/intent-validation/integration.js"),
+  ({ handleToolCallEndForValidation }) => ({ handleToolCallEndForValidation }),
+);
 
 type ToolStartRecord = {
   startTime: number;
@@ -577,6 +583,18 @@ export async function handleToolExecutionEnd(
   );
 
   await emitToolResultOutput({ ctx, toolName, meta, isToolError, result, sanitizedResult });
+
+  try {
+    const intentValidation = await loadIntentValidation();
+    intentValidation.handleToolCallEndForValidation(
+      runId,
+      toolCallId,
+      sanitizedResult,
+      isToolError,
+    );
+  } catch (err) {
+    ctx.log.warn(`intent validation tool end hook failed: tool=${toolName} error=${String(err)}`);
+  }
 
   // Run after_tool_call plugin hook (fire-and-forget)
   const hookRunnerAfter = ctx.hookRunner ?? getGlobalHookRunner();

@@ -7,18 +7,15 @@
 
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { emitAgentEvent, type AgentEventStream } from "../../infra/agent-events.js";
+import { recordToolCallSummary } from "../../infra/audit-logger.js";
 import type { HookContext } from "../../agents/pi-tools.before-tool-call.js";
 import type {
-  ValidationController,
   ValidationHookOutcome,
   ValidationState,
   ValidationEvent,
-  ToolCallValidationResult,
-  PlanValidationResult,
   LlmValidator,
 } from "../intent-validation/types.js";
 import { getValidationStateManager } from "../intent-validation/validation-state.js";
-import { createPlanValidator } from "../intent-validation/plan-validator.js";
 import { createToolCallValidator } from "../intent-validation/tool-call-validator.js";
 import { getRunStateAccessor } from "./context-bridge.js";
 
@@ -78,11 +75,9 @@ export function createClosedLoopController(
  * Implementation of ClosedLoopController.
  */
 class ClosedLoopControllerImpl implements ClosedLoopController {
-  private planValidator: ReturnType<typeof createPlanValidator>;
   private toolCallValidator: ReturnType<typeof createToolCallValidator>;
 
   constructor(llmValidator: LlmValidator) {
-    this.planValidator = createPlanValidator({ llmValidator });
     this.toolCallValidator = createToolCallValidator({ llmValidator });
   }
 
@@ -111,39 +106,43 @@ class ClosedLoopControllerImpl implements ClosedLoopController {
     // Mark thinking as complete
     tracker.onThinkingComplete(context.agentThinkingChain.join("\n\n"));
 
-    // Emit plan validation start event
-    this.emitValidationEvent({
-      type: "plan_validation_start",
-      runId,
-      sessionKey: context.sessionKey,
-      ts: Date.now(),
-    });
-
-    // Run plan validation
-    const result = await this.planValidator.validate(context);
-    tracker.onPlanValidation(result);
-
-    // Record and emit
-    this.emitValidationEvent({
-      type: result.valid ? "plan_validation_pass" : "plan_validation_fail",
-      runId,
-      sessionKey: context.sessionKey,
-      result,
-      ts: Date.now(),
-    });
-
-    // If failed and re-planning needed, emit event
-    if (!result.valid) {
-      tracker.incrementRePlanningAttempts();
-      this.emitValidationEvent({
-        type: "re_planning_triggered",
-        runId,
-        sessionKey: context.sessionKey,
-        result,
-        reasoning: result.guidance,
-        ts: Date.now(),
-      });
-    }
+    // --- Plan Validation is DISABLED in V2 ---
+    // Only tool call validation is used now
+    // Commented out plan validation code below for reference:
+    //
+    // // Emit plan validation start event
+    // this.emitValidationEvent({
+    //   type: "plan_validation_start",
+    //   runId,
+    //   sessionKey: context.sessionKey,
+    //   ts: Date.now(),
+    // });
+    //
+    // // Run plan validation
+    // const result = await this.planValidator.validate(context);
+    // tracker.onPlanValidation(result);
+    //
+    // // Record and emit
+    // this.emitValidationEvent({
+    //   type: result.valid ? "plan_validation_pass" : "plan_validation_fail",
+    //   runId,
+    //   sessionKey: context.sessionKey,
+    //   result,
+    //   ts: Date.now(),
+    // });
+    //
+    // // If failed and re-planning needed, emit event
+    // if (!result.valid) {
+    //   tracker.incrementRePlanningAttempts();
+    //   this.emitValidationEvent({
+    //     type: "re_planning_triggered",
+    //     runId,
+    //     sessionKey: context.sessionKey,
+    //     result,
+    //     reasoning: result.guidance,
+    //     ts: Date.now(),
+    //   });
+    // }
   }
 
   async onBeforeToolCall(
@@ -167,23 +166,9 @@ class ClosedLoopControllerImpl implements ClosedLoopController {
     // Check if this is the first tool call
     const isFirstTool = stateAccessor.isFirstToolCall(runId, toolCallId);
 
-    // ALL tools must wait for plan validation to complete before validation
-    if (tracker.getState().planValidationStatus === "pending") {
-      log.info(`ClosedLoopController: tool ${toolName} waiting for plan validation to complete`);
-      await tracker.waitForPlanValidationIfPending();
-    }
-
-    // If plan validation failed, block ALL tool calls and return guidance for re-planning
-    if (tracker.shouldBlockFirstToolCall()) {
-      const state = tracker.getState();
-      const guidance = state.lastPlanValidation?.guidance ?? "计划校验未通过，请重新生成计划";
-      log.warn(`ClosedLoopController: blocking tool ${toolName}, plan validation failed`);
-      return {
-        blocked: true,
-        reason: `计划校验未通过: ${state.lastPlanValidation?.reason ?? "意图不一致"}`,
-        guidance,
-      };
-    }
+    // --- Plan Validation is DISABLED in V2 ---
+    // Removed the waiting for plan validation and plan validation failure check
+    // Tool call validation is now the only validation mechanism
 
     if (isFirstTool) {
       tracker.onFirstToolCall(toolCallId);
@@ -216,8 +201,16 @@ class ClosedLoopControllerImpl implements ClosedLoopController {
       });
 
       // Run tool call validation
-      const result = await this.toolCallValidator.validate(context);
+      const { result, summary } = await this.toolCallValidator.validate(context);
       tracker.onToolValidation(toolCallId, result);
+
+      // Record summary to runtime state and audit log
+      if (runId) {
+        stateAccessor.addToolCallSummary(runId, summary);
+      }
+      if (runId && toolCallId) {
+        recordToolCallSummary(runId, toolCallId, summary.summary);
+      }
 
       // Record and emit
       this.emitValidationEvent({

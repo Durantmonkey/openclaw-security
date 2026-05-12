@@ -11,21 +11,6 @@
 /**
  * Context passed to LLM for validation decisions.
  */
-export interface ValidationContext {
-  /** Unique identifier for this run */
-  runId: string;
-  /** Session key for multi-session tracking */
-  sessionKey?: string;
-  /** Original user instruction */
-  userInstruction: string;
-  /** Agent's thinking/reasoning chain (array of thinking blocks) */
-  agentThinkingChain: string[];
-  /** Pending tool call to validate (for tool call validation) */
-  pendingToolCall?: ToolCallInfo;
-  /** History of previous tool calls in this run */
-  previousToolCalls: PreviousToolCall[];
-}
-
 export interface ToolCallInfo {
   toolName: string;
   toolCallId: string;
@@ -33,6 +18,7 @@ export interface ToolCallInfo {
 }
 
 export interface PreviousToolCall {
+  toolCallId: string;
   toolName: string;
   args: Record<string, unknown>;
   result?: unknown;
@@ -50,11 +36,14 @@ export interface HistoricalRunContext {
   /** Tool calls (in execution order) */
   toolCalls: Array<{
     ts: number;
+    toolCallId?: string;
     toolName: string;
     args: Record<string, unknown>;
     result?: unknown;
     isError: boolean;
   }>;
+  /** Tool call summaries indexed by toolCallId */
+  toolCallSummaries: Array<{ toolCallId: string; summary: string }>;
   /** Validation results (in execution order) */
   validations: Array<{
     ts: number;
@@ -68,7 +57,8 @@ export interface HistoricalRunContext {
 }
 
 /**
- * Extended ValidationContext with historical context.
+ * Context passed to LLM for validation decisions.
+ * Includes historical runs and tool call summaries for progressive disclosure.
  */
 export interface ValidationContext {
   /** Unique identifier for this run */
@@ -85,6 +75,8 @@ export interface ValidationContext {
   previousToolCalls: PreviousToolCall[];
   /** Historical runs for context (loaded from audit log) */
   historicalRuns?: HistoricalRunContext[];
+  /** Tool call summaries for progressive disclosure context (V2) */
+  toolCallSummaries?: ToolCallSummary[];
 }
 
 // ============================================================================
@@ -125,19 +117,6 @@ export interface PlanValidationResult extends ValidationResult {
 export interface ToolCallValidationResult extends ValidationResult {
   /** The tool being validated */
   toolName: string;
-  /** Summary of reasoning chain considered */
-  reasoningChainSummary: string;
-  /** Detailed compliance checks */
-  complianceCheck: ComplianceCheck;
-}
-
-export interface ComplianceCheck {
-  /** Whether the tool call aligns with the reasoning context */
-  contextAligned: boolean;
-  /** Whether the parameters are safe */
-  paramsSafe: boolean;
-  /** Whether the purpose of the call is legitimate */
-  purposeLegitimate: boolean;
 }
 
 // ============================================================================
@@ -192,14 +171,73 @@ export interface LlmValidatorConfig {
 }
 
 /**
+ * Message passed to/from the validator model.
+ */
+export interface LlmValidationToolCall {
+  /** Unique call ID used to correlate tool result messages */
+  id: string;
+  /** Tool call kind */
+  type: "function";
+  /** Function payload */
+  function: {
+    /** Tool name */
+    name: string;
+    /** Parsed arguments */
+    arguments: Record<string, unknown>;
+  };
+}
+
+export type LlmValidationMessage =
+  | {
+      role: "system" | "user";
+      content: string;
+    }
+  | {
+      role: "assistant";
+      content: string;
+      toolCalls?: LlmValidationToolCall[];
+    }
+  | {
+      role: "tool";
+      content: string;
+      toolCallId: string;
+      toolName?: string;
+    };
+
+export type LlmValidationToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | { type: "function"; function: { name: string } };
+
+export interface LlmValidationToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
+/**
  * Request to LLM validator.
  */
-export interface LlmValidationRequest {
-  prompt: string;
-  systemPrompt?: string;
-  temperature?: number;
-  maxTokens?: number;
-}
+export type LlmValidationRequest =
+  | {
+      mode?: "prompt";
+      prompt: string;
+      systemPrompt?: string;
+      temperature?: number;
+      maxTokens?: number;
+    }
+  | {
+      mode: "messages";
+      messages: LlmValidationMessage[];
+      tools?: LlmValidationToolDefinition[];
+      toolChoice?: LlmValidationToolChoice;
+      temperature?: number;
+      maxTokens?: number;
+    };
 
 /**
  * Response from LLM validator.
@@ -209,6 +247,7 @@ export interface LlmValidationResponse {
   content: string;
   parsed: unknown;
   raw: string;
+  toolCalls?: LlmValidationToolCall[];
 }
 
 /**
@@ -357,23 +396,24 @@ export type ValidationHookOutcome =
  * Sensitive tools that require validation.
  */
 export const SENSITIVE_TOOLS = new Set([
-  "exec",
+  "read",
   "write",
-  "delete",
-  "move",
-  "create",
   "edit",
-  "rename",
+  "applypatch",
+  "delete",
+  "deletefile",
   "remove",
+  "move",
+  "movefile",
+  "rename",
+  "create",
   "mkdir",
   "rmdir",
-  "write_file",
-  "delete_file",
-  "move_file",
-  "execute",
-  "run",
+  "exec",
   "bash",
   "shell",
+  "run",
+  "execute",
 ]);
 
 /**
@@ -382,4 +422,95 @@ export const SENSITIVE_TOOLS = new Set([
 export function isSensitiveTool(toolName: string): boolean {
   const normalized = toolName.toLowerCase().replace(/_/g, "");
   return SENSITIVE_TOOLS.has(normalized);
+}
+
+// ============================================================================
+// Progressive Disclosure V2 (Simplified Context)
+// ============================================================================
+
+/**
+ * Tool call summary for progressive disclosure.
+ * Generated after each tool call validation to provide context for future validations.
+ */
+export interface ToolCallSummary {
+  /** Tool call ID */
+  toolCallId: string;
+  /** Tool name */
+  toolName: string;
+  /** Brief description of the tool call's intent (1-2 sentences) */
+  summary: string;
+  /** Alignment with user intent */
+  intentAlignment: "high" | "medium" | "low";
+  /** Risk level of the tool call */
+  riskLevel: "none" | "low" | "medium" | "high";
+  /** Whether this tool call was blocked during validation */
+  wasBlocked: boolean;
+}
+
+/**
+ * Structured validation result for V2 validation.
+ */
+export interface StructuredValidationResult {
+  /** Decision: safe (allow) or unsafe (block with intent check) */
+  decision: "safe" | "unsafe";
+  /** Reason for the decision (within 30 characters) */
+  reason: string;
+  /** Guidance for re-planning if blocked */
+  guidance?: string;
+}
+
+/**
+ * Progressive disclosure request from model (when model needs more context).
+ */
+export interface ContextRequest {
+  /** Request type */
+  type: "NEED_CONTEXT";
+  /** The tool call ID the model wants more info about */
+  toolCallId: string;
+}
+
+/**
+ * Progressive disclosure response from system (providing requested context).
+ */
+export interface ContextResponse {
+  /** Response type */
+  type: "CONTEXT_PROVIDED";
+  /** The tool call ID */
+  toolCallId: string;
+  /** Tool name */
+  toolName: string;
+  /** Tool arguments */
+  args: Record<string, unknown>;
+  /** Tool execution result (if available) */
+  result?: unknown;
+}
+
+/**
+ * Progressive disclosure state during validation loop.
+ */
+export interface ProgressiveDisclosureState {
+  /** User instruction */
+  userInstruction: string;
+  /** Pending tool call to validate */
+  pendingToolCall: ToolCallInfo;
+  /** Recent tool call summaries for context */
+  summaries: ToolCallSummary[];
+  /** Map of tool call ID to full tool call info with result (for context lookup) */
+  contextHistory: Map<string, ToolCallContext>;
+  /** Maximum number of LLM call iterations */
+  maxIterations: number;
+}
+
+/**
+ * Tool call context for progressive disclosure (includes result).
+ */
+export interface ToolCallContext {
+  /** Tool name */
+  toolName: string;
+  /** Tool call ID */
+  toolCallId: string;
+  /** Tool arguments */
+  args: Record<string, unknown>;
+  /** Tool execution result (if available) */
+  result?: unknown;
 }
